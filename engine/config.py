@@ -28,6 +28,13 @@ DEFAULTS = {
     "slack_context_days": 2,
     "slack_refresh_hours": 4,     # sooner (30 min) after a dictation into Slack
     "agent_learning": True,       # learn from fixes made before sending to Claude Code
+    # Long dictations regrouped into an outline by Claude (outline.py). Off by default:
+    # it sends that dictation's transcript to the Anthropic API and needs the user's key.
+    "outline": False,
+    "outline_model": "claude-haiku-5-5",
+    "outline_min_seconds": 60,    # shorter dictations are rarely a list of points
+    "outline_min_chars": 150,
+    "outline_timeout_s": 8,       # past this the local result is used
 }
 
 

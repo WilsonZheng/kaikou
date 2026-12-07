@@ -16,8 +16,9 @@ import numpy as np
 from asr import Recognizer
 from context import ContextSource, is_name_like, sound_alike
 from slack import SlackSource
-from guard import _CN_NUM, CORRECTION, check, cn_number, novelty, tokens
+from guard import _CN_NUM, CORRECTION, check, check_outline, cn_number, novelty, tokens
 from lexicon import Lexicon, lexicon_mtime
+from outline import Outliner
 from polish import Polisher
 from prompts import build_system_prompt, bullets, user_message
 from segmenter import has_speech, join_texts, session_language
@@ -185,6 +186,15 @@ def space_mixed(text: str) -> str:
     return _LATIN_THEN_CJK.sub(r"\1 \2", _CJK_THEN_LATIN.sub(r"\1 \2", text))
 
 
+# The recognizer sometimes ends a recording with a stray " U" after the last Chinese word
+# (the key click or a breath): "直到你觉得完美 U". Seen only as this one letter.
+_TAIL_ARTIFACT = re.compile(r"(?<=[㐀-鿿])\s+U[。.]?\s*$")
+
+
+def strip_tail_artifact(text: str) -> str:
+    return _TAIL_ARTIFACT.sub("", text)
+
+
 def collapse_acronyms(text: str) -> str:
     """Chinese mode spells acronyms out ("P.R.", "C I C D"); join them back."""
     text = _DOTTED.sub(lambda m: m.group(1).replace(".", ""), text)
@@ -247,6 +257,7 @@ class Pipeline:
         self.asr = Recognizer(cfg["asr_model"])
         self.asr.set_hotwords(lexicon.hotwords)
         self.allowed = {t for term in lexicon.terms for t in tokens(term)}
+        self.outliner = Outliner(cfg, lexicon.examples)
         self.polisher = None
         if cfg["polish"]:
             status("加载整理模型…")
@@ -324,6 +335,7 @@ class Pipeline:
         self.allowed = {t for term in lexicon.terms for t in tokens(term)}
         self.allowed |= {t for _, dst in lexicon.learned_hints for t in tokens(dst)}
         self.asr.set_hotwords(lexicon.hotwords)
+        self.outliner.set_examples(lexicon.examples)
         if self.polisher and full:
             done = (self.polisher.set_system_prompt(self._system_prompt(minimal=True), "minimal", should_stop)
                     and self.polisher.set_system_prompt(self._system_prompt(), "default", should_stop))
@@ -488,8 +500,10 @@ class Pipeline:
         terms = session_terms(session)
         if not session.segments or has_speech(tail_audio, session.segmenter.levels()):
             tail, tail_time = self.asr.transcribe(tail_audio, language=session.lang, terms=terms[:ASR_TERMS])
+            tail = strip_tail_artifact(tail)
         raw = join_texts([f.result()[0] for _, _, f in session.segments] + [tail])
         timings = {"segments": len(session.segments), "asr_bg": round(seg_time, 3), "asr_tail": round(tail_time, 3)}
+        outline = self._start_outline(raw, len(audio) / 16000, terms)
 
         if self.cfg.get("chunked", True) and session.segments:
             self.advance_chunks(session)  # anything the background did not get to
@@ -502,8 +516,41 @@ class Pipeline:
                 timings["bg_" + k] = v
         else:
             text = self.edit(raw, session.app_name, timings, context=getattr(session, "context", ""), terms=terms)
+        result = {"text": strip_tail_artifact(text), "raw": strip_tail_artifact(raw), "timings": timings}
+        if outline:
+            outlined = self._finish_outline(outline, timings)
+            if outlined:
+                result["text_local"], result["text"] = result["text"], outlined
         timings["total_engine"] = round(time.perf_counter() - t0, 3)
-        return {"text": text, "raw": raw, "timings": timings}
+        return result
+
+    # ---------- outline for long dictations (optional, cloud) ----------
+
+    def _start_outline(self, raw: str, seconds: float, terms: list[str]):
+        """Sends the transcript off as soon as it exists, so the request runs while the
+        local post-edit finishes. Returns None when this dictation gets no outline."""
+        fixed = written_numbers(collapse_acronyms(self.lexicon.apply(strip_tail_artifact(raw))))
+        if not self.outliner.wanted(fixed, seconds):
+            return None
+        hints = self.lexicon.hints_for(fixed)
+        allowed = self.allowed | {t for _, dst in hints for t in tokens(dst)}
+        job = self.outliner.start(fixed, hints[:8])
+        return (job, fixed, allowed, time.perf_counter()) if job else None
+
+    def _finish_outline(self, outline, timings: dict) -> str | None:
+        """The outline, or None to keep the local result (slow, failed, or unfaithful)."""
+        job, fixed, allowed, started = outline
+        text, status = self.outliner.result(job, started)
+        timings["outline_s"] = round(time.perf_counter() - started, 3)
+        if text:
+            text = bullets(space_mixed(clean_fillers(self.lexicon.apply(text))))
+            why = check_outline(fixed, text, allowed)
+            if why:
+                # Never log dictated text; history (if enabled) has both versions' source.
+                log.warning("outline rejected (%s): %d -> %d chars", why, len(fixed), len(text))
+                text, status = None, f"rejected: {why}"
+        timings["outline"] = status
+        return text
 
 
 class _Done:

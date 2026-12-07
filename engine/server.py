@@ -406,6 +406,8 @@ class Server:
                "app_name": s.app_name, "duration": round(s.n / 16000, 2), "audio": wav_path}
         if result:
             rec.update(raw=result["raw"], text=result["text"], timings=result["timings"])
+            if result.get("text_local"):  # the outline replaced it (outline.py)
+                rec["text_local"] = result["text_local"]
         else:
             rec["failed"] = True
         with open(os.path.join(hdir, f"{day}.jsonl"), "a", encoding="utf-8") as f:

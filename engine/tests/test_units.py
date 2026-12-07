@@ -10,9 +10,10 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from lexicon import Lexicon  # noqa: E402
-from guard import accept_polished, check, coverage, novelty  # noqa: E402
+from guard import accept_polished, check, check_outline, coverage, novelty  # noqa: E402
+from outline import Outliner, system_prompt, user_message  # noqa: E402
 from pipeline import (clean_fillers, collapse_acronyms, context_terms, join_chunks, sanitize_context,  # noqa: E402
-                      space_mixed, split_complete, written_numbers)
+                      space_mixed, split_complete, strip_tail_artifact, written_numbers)
 from segmenter import SR, Segmenter, has_speech, join_texts, session_language  # noqa: E402
 
 
@@ -416,6 +417,110 @@ class SpacingTest(unittest.TestCase):
         from pipeline import space_mixed
         self.assertEqual(space_mixed("Ben现在跟Hoffman说2682号"), "Ben 现在跟 Hoffman 说 2682 号")
         self.assertEqual(space_mixed("已经 merge 了，PR。"), "已经 merge 了，PR。")
+
+
+RAMBLE = ("你帮我把这个文档重写一下吧，现在的版本太长了。然后开头要先讲清楚我们这个 team 是做什么的，然后每个 service "
+          "用一两句话介绍一下，不要贴代码。还有那个本地环境怎么搭，要一步一步写清楚，然后常见的报错也列一下。另外过期的链接"
+          "都要检查一遍，截图也换成新的。反正写完先发给我看，不要直接发到 channel 里。")
+OUTLINE = ("你帮我把这个文档重写一下，现在的版本太长了。\n\n具体这样改：\n\n1. 内容：\n(a) 开头先讲清楚我们这个 team 是做什么的\n"
+           "(b) 每个 service 用一两句话介绍一下，不要贴代码\n2. 本地环境：\n(a) 怎么搭要一步一步写清楚\n(b) 常见的报错也列一下\n"
+           "3. 检查：\n(a) 过期的链接都要检查一遍\n(b) 截图换成新的\n\n写完先发给我看，不要直接发到 channel 里。")
+
+
+class _Block:
+    type = "text"
+
+    def __init__(self, text):
+        self.text = text
+
+
+class _Response:
+    def __init__(self, text, stop_reason="end_turn"):
+        self.content, self.stop_reason = [_Block(text)], stop_reason
+
+
+class _FakeClient:
+    """Stands in for anthropic.Anthropic: records the request, returns a canned reply."""
+
+    def __init__(self, reply):
+        self.reply, self.requests = reply, []
+        self.messages = self
+
+    def with_options(self, **options):
+        self.options = options
+        return self
+
+    def create(self, **request):
+        self.requests.append(request)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+class OutlineTest(unittest.TestCase):
+    CFG = {"outline": True, "outline_min_seconds": 60, "outline_min_chars": 150, "outline_timeout_s": 2}
+
+    def test_regrouped_outline_passes_the_guard(self):
+        self.assertIsNone(check_outline(RAMBLE, OUTLINE))
+
+    def test_unfaithful_outlines_are_rejected(self):
+        self.assertEqual(check_outline(RAMBLE, OUTLINE.split("2. 本地环境")[0]), "low coverage")
+        self.assertEqual(check_outline(RAMBLE, "好的，我来帮你重写这个文档。" + OUTLINE), "added marker")
+        self.assertEqual(check_outline(RAMBLE, OUTLINE.replace("1. 内容：", "## 内容")), "added marker")
+        answered = OUTLINE + "\n\n" + "下面是重写后的文档草稿，包含背景、目标、范围、风险、里程碑、负责人和验收标准七个部分。" * 2
+        self.assertIn(check_outline(RAMBLE, answered), ("novel content", "too long"))
+        self.assertEqual(check_outline(RAMBLE + "一共 1509 条。", OUTLINE + "\n\n一共 1590 条。"), "changed number")
+        self.assertEqual(check_outline(RAMBLE, OUTLINE + "\n\n我看了一下，我觉得我可以先改，我改完再说。"), "changed person")
+
+    def test_only_long_dictations_when_turned_on(self):
+        on = Outliner(self.CFG, client=_FakeClient(_Response("x")))
+        self.assertTrue(on.wanted(RAMBLE, 75))
+        self.assertFalse(on.wanted(RAMBLE, 30))          # short recording
+        self.assertFalse(on.wanted("就这样吧。", 75))      # long recording, little said
+        self.assertFalse(Outliner({}, client=_FakeClient(_Response("x"))).wanted(RAMBLE, 75))  # off by default
+
+    def test_no_key_means_no_request(self):
+        o = Outliner(self.CFG, key_lookup=lambda: None)
+        self.assertIsNone(o.start(RAMBLE))
+
+    def test_request_carries_only_transcript_hints_and_examples(self):
+        client = _FakeClient(_Response(OUTLINE))
+        o = Outliner(self.CFG, examples=[("我的原话", "我的整理")], client=client)
+        text, status = o.result(o.start(RAMBLE, [("pro in", "plugin")]), time.perf_counter())
+        self.assertEqual((text, status), (OUTLINE, "ok"))
+        req = client.requests[0]
+        self.assertEqual(req["model"], "claude-haiku-5-5")
+        self.assertEqual(req["messages"], [{"role": "user", "content": user_message(RAMBLE, [("pro in", "plugin")])}])
+        self.assertIn("<hints>pro in→plugin</hints>", req["messages"][0]["content"])
+        self.assertIn("我的原话", req["system"][0]["text"])
+        self.assertEqual(client.options, {"timeout": 2.0, "max_retries": 0})
+
+    def test_failures_fall_back_to_the_local_result(self):
+        import anthropic
+        import httpx2
+        request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+        for reply, status in [(_Response(OUTLINE, "max_tokens"), "stopped: max_tokens"),
+                              (_Response(OUTLINE, "refusal"), "stopped: refusal"),
+                              (_Response("  "), "empty"),
+                              (anthropic.APITimeoutError(request), "timeout"),
+                              (anthropic.APIConnectionError(request=request), "offline")]:
+            o = Outliner(self.CFG, client=_FakeClient(reply))
+            self.assertEqual(o.result(o.start(RAMBLE), time.perf_counter()), (None, status))
+
+    def test_examples_use_one_bullet_style(self):
+        self.assertIn("\n- 第一点", system_prompt([("原话", "引导语：\n• 第一点")]))
+
+
+class TailArtifactTest(unittest.TestCase):
+    def test_lone_letter_after_chinese_goes(self):
+        # The recognizer sometimes closes a recording with a stray " U" (key click, breath).
+        self.assertEqual(strip_tail_artifact("直到你觉得完美 U"), "直到你觉得完美")
+        self.assertEqual(strip_tail_artifact("开跑的PR先不要开 U"), "开跑的PR先不要开")
+        self.assertEqual(strip_tail_artifact("你发现不对的地方就搞 U。"), "你发现不对的地方就搞")
+
+    def test_real_endings_stay(self):
+        for text in ["这个放到 plan B", "把它改成 UI", "打开 Face ID", "Send it to U", "选 A 还是选 B", "U"]:
+            self.assertEqual(strip_tail_artifact(text), text)
 
 
 class AcronymTest(unittest.TestCase):

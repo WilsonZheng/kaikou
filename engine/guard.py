@@ -173,5 +173,36 @@ def check(raw: str, out: str, allowed: set[str] = frozenset()) -> str | None:
     return None
 
 
+def check_outline(raw: str, out: str, allowed: set[str] = frozenset()) -> str | None:
+    """The same faithfulness checks for a regrouped outline (outline.py). An outline
+    moves sentences under headings, so the two checks that depend on order or on
+    sentences staying whole (who does what, a dropped sentence) are replaced by coverage
+    alone, and a pronoun may not appear much more often than it was said (Typeless's
+    own outlines add one now and then: "站在他们的立场")."""
+    if not out.strip():
+        return "empty"
+    r, o = len(raw.strip()), len(out.strip())
+    if o < 0.3 * r:
+        return "too short"
+    if o > 1.5 * r + 40:
+        return "too long"
+    if novelty(raw, out, allowed) > MAX_NOVELTY:
+        return "novel content"
+    corrected = bool(CORRECTION.search(raw))
+    if coverage(raw, out) < (MIN_COVERAGE_CORRECTED if corrected else MIN_COVERAGE):
+        return "low coverage"
+    if added_marker(raw, out) or re.search(r"(?m)^#{1,6} ", out):
+        return "added marker"
+    for person in "123":
+        count = lambda t: sum(_PERSON_CLASS[c] == person for c in _PERSON.findall(t.replace("其他", "")))
+        if count(out) > count(raw) + 2:
+            return "changed person"
+    if changed_number(raw, out):
+        return "changed number"
+    if not corrected and dropped_limit(raw, out):
+        return "dropped limit"
+    return None
+
+
 def accept_polished(raw: str, out: str, allowed: set[str] = frozenset()) -> bool:
     return check(raw, out, allowed) is None
