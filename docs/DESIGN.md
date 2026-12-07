@@ -212,6 +212,9 @@ How:
   runs `gc.collect()` and `mx.clear_cache()`; the wired limit is a ceiling, nothing stays
   wired). The engine reports ready without them. `begin` (key down) queues the load on
   the GPU thread ahead of that dictation's own jobs, so it runs while the user talks.
+  If they are still talking when it finishes, the models are touched once: the first
+  pass through freshly loaded weights is slow (a 7 s dictation waited 4.3 s without
+  the touch, 1.3 s with it).
 - **Idle unload.** The watcher unloads when no dictation began or finished for
   `idle_unload_s`. The 45 s keep-warm touch (`keep_warm_s`) still runs, but only while
   the models are loaded, so it stops with the unload. `"idle_unload_s": 0` restores the
