@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import gc
 import logging
 import os
 import re
@@ -249,8 +250,51 @@ class Pipeline:
         self.polisher = None
         if cfg["polish"]:
             status("加载整理模型…")
+            # Nothing is loaded here: see load_models. The minimal prompt is only for a
+            # rejected edit, so its cache (0.4 GB) is read from disk when that happens.
             self.polisher = Polisher(cfg["llm_model"], self._system_prompt(),
-                                     extra_prompts={"minimal": self._system_prompt(minimal=True)})
+                                     extra_prompts={"minimal": self._system_prompt(minimal=True)},
+                                     cache_dir=os.path.join(os.path.dirname(history_dir), "prompt-cache")
+                                     if history_dir else None, on_demand=("minimal",))
+
+    # ---------- models in memory ----------
+
+    @property
+    def loaded(self) -> bool:
+        return self.asr.loaded and (not self.polisher or self.polisher.loaded)
+
+    def needs_first_build(self) -> bool:
+        """True until the post-editor's prompts have been prefilled and saved once. That
+        takes tens of seconds, so it is done at startup instead of in a dictation."""
+        return bool(self.polisher) and not self.polisher.has_disk_cache()
+
+    def load_models(self) -> None:
+        """Recognizer first: it is needed as soon as the first pause is heard."""
+        if self.loaded:
+            return
+        t = time.perf_counter()
+        self.asr.load()
+        asr_s = time.perf_counter() - t
+        if self.polisher:
+            self.polisher.load()
+        log.info("models loaded in %.1fs (asr %.1fs, llm %.1fs)", time.perf_counter() - t, asr_s,
+                 time.perf_counter() - t - asr_s)
+
+    def unload_models(self) -> None:
+        """Gives the weights, the cached prompts and MLX's buffers back to the system."""
+        self.asr.unload()
+        if self.polisher:
+            self.polisher.unload()
+        gc.collect()
+        mx.clear_cache()
+
+    def prompts_stale(self) -> bool:
+        """The vocabulary changed while the post-editor was not loaded (or a rebuild was
+        interrupted): its cached prompts are from the older text."""
+        return bool(self.polisher and self.polisher.loaded and self.polisher.stale())
+
+    def refresh_prompts(self, should_stop=None) -> bool:
+        return self.polisher.refresh(should_stop)
 
     def _context_source(self, lexicon: Lexicon) -> ContextSource | None:
         if not self.cfg.get("context_terms", True):
@@ -296,6 +340,7 @@ class Pipeline:
         return lexicon_mtime(path) != self.lexicon.mtime
 
     def warmup(self) -> None:
+        self.load_models()
         self.asr.warmup()
         if self.polisher:
             self.polisher.polish(user_message("测试"), source="测试")
@@ -304,6 +349,8 @@ class Pipeline:
         """Pages both models back in after idle time. Under memory pressure macOS evicts
         them, and the first dictation after an hour paid ~3 s for it; doing this when the
         key goes down hides that behind the user's speech."""
+        if not self.loaded:
+            return  # nothing to keep warm; the next dictation loads them
         t, faults = time.perf_counter(), _faults()
         self.asr.transcribe(np.zeros(8_000, dtype=np.float32))
         asr_s = time.perf_counter() - t

@@ -15,7 +15,10 @@ DEFAULTS = {
     "background_beams": 4,
     "segment": {"min_segment_s": 16.0, "max_segment_s": 28.0, "min_pause_s": 0.45},
     "keep_history": True,
-    "keep_warm_s": 45,
+    "keep_warm_s": 45,            # touch interval while the models are loaded
+    # Models are released after this many seconds without a dictation and loaded again
+    # when the next one starts (hidden behind the speech). 0 keeps them loaded for good.
+    "idle_unload_s": 300,
     "audio_keep_days": 30,        # recorded audio; the text history is kept
     "learned_stale_days": 60,     # one-off corrections that never came back
     "context_terms": True,        # bias each dictation toward names in recent use
@@ -26,6 +29,18 @@ DEFAULTS = {
     "slack_refresh_hours": 4,     # sooner (30 min) after a dictation into Slack
     "agent_learning": True,       # learn from fixes made before sending to Claude Code
 }
+
+
+def local_model(model_id: str) -> str:
+    """The downloaded snapshot's folder, so loading a model never waits for the network;
+    the id itself when it is not downloaded yet (or is already a path)."""
+    if os.path.exists(model_id):
+        return model_id
+    try:
+        from huggingface_hub import snapshot_download
+        return snapshot_download(model_id, local_files_only=True)
+    except Exception:
+        return model_id
 
 
 def load_config(support: str) -> dict:

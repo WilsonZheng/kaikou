@@ -39,7 +39,8 @@ Non-goals: meeting notes, commands, translation mode, multi-user settings, Windo
 ```
 
 The app owns the permissions (Microphone, Accessibility) and the UI. The engine is a
-child process the app starts and restarts; it keeps both models warm in memory.
+child process the app starts and restarts; it loads both models when a dictation begins
+and releases them after five idle minutes (see Memory).
 
 ## Model choice (measured, not assumed)
 
@@ -136,7 +137,8 @@ with ~17–27 GB of swap in use, so the engine budget is ~8 GB.
    decoding. Measured ~1.7× on short contexts; MLX's quantized matmul cost grows almost
    linearly with the verified width (41 ms for 2 tokens, +18 ms per extra token on the
    M2 Pro), which caps the gain.
-5. **Wired weights** — `mx.set_wired_limit(9.5 GB)`; without it, swap pressure on this
+5. **Wired weights** (while loaded; see Memory for the idle unload) —
+   `mx.set_wired_limit(9.5 GB)`; without it, swap pressure on this
    machine paged the model out between requests (prefill p50 2.6 s instead of 0.5 s).
    After the Mac sleeps, macOS drops that residency and MLX does not ask again: from
    2026-10-30 to 11-02 every keep-warm touch paged ~9 GB back in (3.5 s, every 45 s),
@@ -189,6 +191,68 @@ recall 81.5 → 83.1 with MER unchanged, but chunks of two hypotheses cannot be 
 safely (risk of duplicated sentences), and on short unchunked dictations it only moved
 MER 9.4 → 9.0 for +0.2–0.3 s. Short dictations (under 16 s) are already close to
 Typeless: MER 9.4 against Typeless's own output, 100% term recall.
+
+## Memory
+
+Until 2026-12-08 the engine kept both models loaded and wired from launch to quit, 8.4 GB
+(`top -l 1 -pid <pid> -stats mem`), and touched them every 45 s so macOS could not page
+them out. On a 32 GB machine that also runs everything else, that filled the swap and
+made the whole Mac lag. Now the models are in memory only around dictations:
+
+| State | Engine memory (top) |
+|---|---|
+| launched, or idle for `idle_unload_s` (300 s) | 0.3 GB |
+| loaded, between dictations | 8.0 GB (was 8.4) |
+| peak inside a 34 s dictation | 9.2 GB (MLX's buffer cache, capped at 1 GB, given back after the result) |
+
+How:
+
+- **Lazy load.** `Recognizer` and `Polisher` hold settings only; `load()` brings the
+  weights, `unload()` drops them (`Pipeline.load_models` / `unload_models`, which also
+  runs `gc.collect()` and `mx.clear_cache()`; the wired limit is a ceiling, nothing stays
+  wired). The engine reports ready without them. `begin` (key down) queues the load on
+  the GPU thread ahead of that dictation's own jobs, so it runs while the user talks.
+- **Idle unload.** The watcher unloads when no dictation began or finished for
+  `idle_unload_s`. The 45 s keep-warm touch (`keep_warm_s`) still runs, but only while
+  the models are loaded, so it stops with the unload. `"idle_unload_s": 0` restores the
+  old behaviour (load at launch, never unload).
+- **Prompt caches on disk.** Loading the weights is quick; prefilling the post-editor's
+  two system prompts (5,400 and 2,800 tokens) took 34 s. Each cache is saved to
+  `~/Library/Application Support/Kaikou/prompt-cache/<name>.safetensors` (0.8 + 0.4 GB)
+  with a `.key` file (model + prompt text), and a load reads it back in under a second.
+  The "minimal" prompt, used only after a rejected edit, is read from its file each time
+  and never stays in memory (-0.4 GB).
+- **Background work never loads a model.** Agent learning, daily maintenance and the
+  Slack refresh are file and subprocess work. A changed `lexicon.json` while unloaded
+  only stores the new prompt text; the next dictation loads the cache built from the old
+  text (it never waits for a rebuild), and the watcher rebuilds and saves once that
+  dictation is done. Only the very first start (no cache files yet) loads at launch.
+- `config.local_model` resolves the downloaded snapshot folder, so a load makes no
+  request to the Hugging Face hub.
+
+Cost, measured on this Mac (M2 Pro, 32 GB) by streaming three of the user's recordings
+at real speed into the engine, shortly after a reboot with memory free:
+
+| | Waiting after release |
+|---|---|
+| 3.8 s dictation, models loaded | 0.75 s |
+| 3.8 s dictation, first after an idle unload | 1.12 s |
+| 7.1 s dictation, loaded | 1.28 s |
+| 34 s dictation, loaded | 1.25 s |
+
+The reload itself took 3.0 s and 4.1 s (recognizer 1.2-1.3 s, post-editor 1.7-2.8 s) and
+started at key down, so anything longer than about 3 s of speech hides it; a one-word
+dictation right after an idle period waits up to about 3 s more. Those numbers had the
+weight files in the file cache. With the files cold (measured once, before the reboot,
+with swap full): recognizer 6.0 s, post-editor 4.6 s. Under heavy memory pressure
+everything is slower with or without this change (one run with 11.5 of 12 GB swap in
+use: 40 s to load).
+
+Not done: a smaller post-editor. The table under Model choice already measured
+Qwen3-4B 4-bit (it would cut the loaded size to about 5.5 GB): MER 40.9 against 33.9,
+worse than no post-editor at all, and 7 of 102 edits rejected. `"llm_model"` in
+`config.json` still switches it, and `"polish": false` leaves only the recognizer
+(about 2.5 GB loaded).
 
 ## Quality, blind-judged
 

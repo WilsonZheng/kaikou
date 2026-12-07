@@ -17,19 +17,18 @@ import mlx.core as mx
 import numpy as np
 from mlx_audio.stt import load
 
+from config import local_model
+
 _LANG_TAG = re.compile(r"^\s*language\s+[\w-]+\s*<asr_text>", re.I)
 _SUFFIX = "<|audio_end|><|im_end|>\n<|im_start|>assistant\n"
 
 
 class Recognizer:
     def __init__(self, model_id: str):
+        """Holds the settings only; the weights come with load() (or the first
+        transcribe) and go with unload(), so an idle engine keeps no model."""
         self.model_id = model_id
-        self.model = load(model_id)
-        self.tok = self.model._tokenizer
-        self.eos = self.model._eos_token_ids()
-        self.audio_token = self.model.config.audio_token_id
-        self._head_ids = self.tok.encode("<|im_end|>\n<|im_start|>user\n<|audio_start|>", add_special_tokens=False)
-        self._suffix_ids = self.tok.encode(_SUFFIX, add_special_tokens=False)
+        self.model = None
         self.context = ""
         self._leak = None
         self._orders: list[dict[str, int]] = []  # each list the model was given, in order
@@ -45,6 +44,30 @@ class Recognizer:
         self._leak = _leak_pattern(hotwords)
         self._orders = [{h: i for i, h in enumerate(hotwords)}]
         self._leak_extra = ((), self._leak, self._orders)
+        self._prefix_cache = None
+        if self.model is not None:
+            self._build_prefix()
+
+    @property
+    def loaded(self) -> bool:
+        return self.model is not None
+
+    def load(self) -> None:
+        if self.model is not None:
+            return
+        self.model = load(local_model(self.model_id))
+        self.tok = self.model._tokenizer
+        self.eos = self.model._eos_token_ids()
+        self.audio_token = self.model.config.audio_token_id
+        self._head_ids = self.tok.encode("<|im_end|>\n<|im_start|>user\n<|audio_start|>", add_special_tokens=False)
+        self._suffix_ids = self.tok.encode(_SUFFIX, add_special_tokens=False)
+        self._build_prefix()
+
+    def unload(self) -> None:
+        """Drops the weights and the cached prefix; the caller frees MLX's buffers."""
+        self.model = self.tok = self._prefix_cache = None
+
+    def _build_prefix(self) -> None:
         # Cached part ends right after the hotwords so per-request context can follow.
         prefix = f"<|im_start|>system\n{self.context}\n" if self.context else "<|im_start|>system\n"
         ids = mx.array(self.tok.encode(prefix, add_special_tokens=False))[None]
@@ -84,6 +107,7 @@ class Recognizer:
         `terms` are names and words likely in this dictation (see context.py)."""
         if len(audio) < 1_600:  # under 0.1 s
             return "", 0.0
+        self.load()
         t = time.perf_counter()
         feats, mask, n_audio = self.model._preprocess_audio(audio.astype(np.float32))
         audio_emb = self.model.get_audio_features(feats, mask)

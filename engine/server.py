@@ -31,7 +31,7 @@ import wave
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-# The weights are wired (_limit_memory), but after the Mac sleeps macOS drops that
+# While loaded the weights are wired (_limit_memory), but after the Mac sleeps macOS drops that
 # residency and MLX never asks again: from then on every keep-warm touch paged ~9 GB
 # back in (3.5 s, every 45 s) and dictations waited for it. MLX re-requests residency
 # on this interval; on memory that is already resident it costs nothing. Read when MLX
@@ -46,6 +46,7 @@ from pipeline import Pipeline  # noqa: E402
 from segmenter import Segmenter  # noqa: E402
 
 log = logging.getLogger("kaikou")
+IDLE_STATUS = "就绪（空闲，模型在下次说话时加载）"
 LOG_DIR = os.path.expanduser("~/Library/Logs/Kaikou")
 
 
@@ -94,6 +95,7 @@ class Server:
         self.sessions: dict[str, Session] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.last_gpu = time.time()
+        self.last_used = time.time()           # last dictation (begin or result), for idle unload
         self._finishing: set[asyncio.Task] = set()
         self._maintained: dt.date | None = None
         self._agent_learned = 0.0
@@ -154,10 +156,16 @@ class Server:
             self.pipeline = Pipeline(self.cfg, lex, status=lambda s: self._set_status(False, s),
                                      history_dir=os.path.join(self.support, "history"),
                                      busy=lambda: bool(self.sessions) or self.pending > 0)
-            self.pipeline.warmup()
-            self._set_status(True, "就绪")
-            log.info("models ready in %.1fs (asr=%s llm=%s terms=%d)", time.time() - t,
-                     self.cfg["asr_model"], self.cfg["llm_model"], len(lex.terms))
+            # Models stay out of memory until the first dictation, unless they are kept
+            # for good (idle_unload_s 0) or the post-editor's prompts were never built.
+            if self.cfg.get("idle_unload_s", 300) <= 0 or self.pipeline.needs_first_build():
+                self._set_status(False, "加载模型中…")
+                self.pipeline.warmup()
+                self.last_used = time.time()
+            self._set_status(True, "就绪" if self.pipeline.loaded else IDLE_STATUS)
+            log.info("engine ready in %.1fs (asr=%s llm=%s terms=%d, models %s)", time.time() - t,
+                     self.cfg["asr_model"], self.cfg["llm_model"], len(lex.terms),
+                     "loaded" if self.pipeline.loaded else "load with the first dictation")
         except Exception as e:  # keep the socket up so the app can show the error
             log.exception("model load failed")
             self._set_status(False, f"模型加载失败：{e}")
@@ -168,6 +176,10 @@ class Server:
             await asyncio.sleep(3)
             p = self.pipeline
             if not p or not self.ready or self.sessions or self.pending:
+                continue
+            idle_s = self.cfg.get("idle_unload_s", 300)
+            if p.loaded and idle_s > 0 and time.time() - self.last_used > idle_s:
+                self.submit(self._unload)
                 continue
             today = dt.date.today()
             if self._maintained != today and maintenance.due(self.support, today):
@@ -183,9 +195,10 @@ class Server:
                 self._agent_learned = time.time()
                 threading.Thread(target=self._learn_from_agents, name="agent-learning", daemon=True).start()
                 continue
-            # Keep the models resident: on this machine macOS pages them out after a few
-            # idle minutes, and the next dictation then waited ~3 s for them.
-            if time.time() - self.last_gpu > self.cfg.get("keep_warm_s", 45):
+            # Keep the loaded models resident: on this machine macOS pages them out after
+            # a few idle minutes, and the next dictation then waited ~3 s for them. Only
+            # until the idle unload above; unloaded models are not loaded to be touched.
+            if p.loaded and time.time() - self.last_gpu > self.cfg.get("keep_warm_s", 45):
                 self.submit(self._touch)
                 continue
             try:
@@ -195,6 +208,13 @@ class Server:
                         p.reload_lexicon(Lexicon.load(self.lexicon_path, self.cfg["hotwords_max"]),
                                          should_stop=lambda: bool(self.sessions))
                     await asyncio.wrap_future(self.submit(reload))
+                elif p.prompts_stale():
+                    # The vocabulary changed while the models were out of memory. They are
+                    # never loaded for that: rebuild now that a dictation brought them back.
+                    def refresh():
+                        if p.loaded and not p.refresh_prompts(should_stop=lambda: bool(self.sessions)):
+                            log.info("prompt rebuild paused for a dictation; will retry")
+                    await asyncio.wrap_future(self.submit(refresh))
             except Exception:
                 log.exception("lexicon reload failed; keeping the previous one")
                 p.lexicon.mtime = os.path.getmtime(self.lexicon_path)  # don't retry every 3 s
@@ -261,8 +281,13 @@ class Server:
                                                                   self.sessions[sid].context)
                 if self.pipeline.slack and "slack" in msg.get("app", "").lower():
                     self.pipeline.slack.poke()
-            if self.pipeline and self.ready and time.time() - self.last_gpu > 30:
-                self.submit(self._touch)
+            self.last_used = time.time()
+            if self.pipeline and self.ready:
+                if not self.pipeline.loaded:
+                    # Starts now, so the loading time is hidden behind the speech.
+                    self.submit(self._ensure_loaded)
+                elif time.time() - self.last_gpu > 30:
+                    self.submit(self._touch)
         elif kind == "audio" and sid in self.sessions:
             s = self.sessions[sid]
             pcm = np.frombuffer(base64.b64decode(msg["pcm16"]), dtype="<i2").astype(np.float32) / 32768.0
@@ -293,6 +318,27 @@ class Server:
             self.pipeline.touch()
         except Exception:
             log.exception("warm-up failed (ignored)")
+
+    def _ensure_loaded(self) -> None:
+        """Runs on the GPU thread ahead of the dictation's own jobs."""
+        if self.pipeline.loaded:
+            return
+        try:
+            self._set_status(True, "加载模型中…")  # still ready: the recording goes on
+            self.pipeline.load_models()
+        except Exception:
+            log.exception("model load failed")  # the dictation's own job reports it
+        finally:
+            self._set_status(True, "就绪" if self.pipeline.loaded else IDLE_STATUS)
+
+    def _unload(self) -> None:
+        """Runs on the GPU thread; a dictation that began meanwhile keeps the models."""
+        idle_s = self.cfg.get("idle_unload_s", 300)
+        if self.sessions or not self.pipeline.loaded or time.time() - self.last_used <= idle_s:
+            return
+        self.pipeline.unload_models()
+        self._set_status(True, IDLE_STATUS)
+        log.info("models unloaded after %.0fs without a dictation", time.time() - self.last_used)
 
     def _cancel(self, s: Session) -> None:
         s.cancelled = True
@@ -335,6 +381,7 @@ class Server:
         try:
             return self.pipeline.finalize(s)
         finally:
+            self.last_used = time.time()
             _release_buffers()
 
     def save_history(self, s: Session, result: dict | None) -> None:
@@ -362,7 +409,8 @@ class Server:
 
 
 def _limit_memory() -> None:
-    """Keep model weights wired (this machine swaps heavily) and cap MLX's buffer cache."""
+    """Keep loaded model weights wired (this machine swaps heavily) and cap MLX's buffer
+    cache. Both are ceilings: nothing is held while the models are unloaded."""
     try:
         import mlx.core as mx
         mx.set_wired_limit(int(9.5 * 1024 ** 3))
