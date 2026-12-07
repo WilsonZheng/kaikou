@@ -326,6 +326,10 @@ class Server:
         try:
             self._set_status(True, "加载模型中…")  # still ready: the recording goes on
             self.pipeline.load_models()
+            if self.sessions:
+                # Still talking: the first pass through freshly loaded weights is slow
+                # (seen: 3.0 s for a tail that takes 0.5 s), so spend it now.
+                self.pipeline.touch()
         except Exception:
             log.exception("model load failed")  # the dictation's own job reports it
         finally:
