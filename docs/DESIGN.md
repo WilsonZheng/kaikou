@@ -316,7 +316,8 @@ Tried and dropped (2026-10-30, replaying the user's long dictations):
 
 ## Privacy
 
-Audio and text stay on the machine. Personal data — the vocabulary (colleague names,
+Audio and text stay on the machine, with one opt-in exception (the outline pass below).
+Personal data — the vocabulary (colleague names,
 internal service names), example pairs, history and audio — lives in
 `~/Library/Application Support/Kaikou/`, never in this public repository.
 
@@ -342,6 +343,28 @@ A space left alone between two changed words keeps them one fix: "Put Ted Design
 "更新tech Design" once taught "Ted" to "更新tech", because the diff saw "Put" deleted and
 "Ted" replaced (the app's own learning, `TokenDiff`, had the same flaw).
 `"agent_learning": false` turns it off.
+
+### Outline pass for long dictations (off by default, cloud)
+
+Typeless turns a long, rambling dictation into a lead-in plus numbered groups with
+sub-points. The local 8B post-editor cannot: asked to restructure the 169 s reference
+recording it either copied the text back as paragraphs or made every sentence its own
+list item (9-15 s), and asked only to plan the grouping it listed nearly everything,
+three-sentence notes included. So this one step can go to the Anthropic API
+(`outline.py`, Claude Haiku), and only when `"outline": true` is in `config.json` and a
+key is stored for Kaikou: the Keychain item `kaikou-anthropic`, or
+`KAIKOU_ANTHROPIC_API_KEY`. `ANTHROPIC_API_KEY` is deliberately ignored, so a key
+exported for other tools never makes Kaikou send anything.
+
+It applies to dictations of 60 s or more (Typeless's own history: lists in 4 of 46
+dictations of 30-60 s, 21 of 41 above 60 s, all 6 above 150 s). The request starts when
+the key is released and runs while the local post-edit finishes; the local result is
+used when the call takes longer than `outline_timeout_s` (8 s), fails, or fails
+`guard.check_outline` (coverage, novelty, markers, numbers; calibrated on Typeless's
+outputs for the same recordings: 7 of 7 pass). What is sent: that dictation's
+transcript, the mishearing hints that occur in it, and the user's own example pairs.
+Never the vocabulary list, the audio, or the text near the cursor. History keeps the
+local version as `text_local` next to the outline, so the two can be compared.
 
 ## Hotkey
 

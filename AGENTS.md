@@ -11,7 +11,7 @@ are about to change first.
   `engine/server.py`).
 - `engine/` — Python + MLX: `server.py` (socket, GPU queue, idle watcher), `pipeline.py`
   (recognize, fix vocabulary, post-edit), `asr.py` (Qwen3-ASR), `polish.py` (Qwen3-8B
-  post-editor), `config.py` (defaults; `config.json` in the support folder overrides).
+  post-editor), `outline.py` (optional cloud outline for long dictations), `config.py` (defaults; `config.json` in the support folder overrides).
 - `scripts/` — `install.sh`, `build_app.sh`, `kaikou-ensure`, `live-test/`.
 - Personal data is never in the repo: `~/Library/Application Support/Kaikou/`
   (`lexicon.json`, `learned.json`, `config.json`, `history/`, `prompt-cache/`, `venv/`,
@@ -66,6 +66,30 @@ Rules to keep when changing the engine:
   memory; `ps` RSS does not). Run one engine at a time: two copies are 16 GB.
 - To measure latency, stream a WAV from `history/audio/` at real speed over the socket
   and read `after_release` in the result (or `Kaikou --transcribe --realtime a.wav`).
+
+## Outline pass (see "Outline pass for long dictations" in docs/DESIGN.md)
+
+The only step that can leave the machine, and off by default. `engine/outline.py` asks
+Claude Haiku to regroup a dictation of 60 s or more into a lead-in plus numbered groups;
+`Pipeline.finalize` starts the request when the transcript exists and keeps the local
+result unless the outline arrives in time and passes `guard.check_outline`.
+
+| `config.json` key | Default | Meaning |
+|---|---|---|
+| `outline` | false | true sends long dictations' transcripts to the Anthropic API. |
+| `outline_model` | `claude-haiku-5-5` | Model for the outline. |
+| `outline_min_seconds` / `outline_min_chars` | 60 / 150 | Shorter dictations are never sent. |
+| `outline_timeout_s` | 8 | Past this the local result is used. |
+
+Rules to keep:
+
+- It needs both `"outline": true` and a key stored for Kaikou (Keychain item
+  `kaikou-anthropic`, or `KAIKOU_ANTHROPIC_API_KEY`). Never read `ANTHROPIC_API_KEY`.
+- Only the transcript, the mishearing hints that occur in it and the user's example
+  pairs are sent: never the vocabulary list, the audio or the text near the cursor.
+- The local post-edit always runs too, and history keeps it as `text_local`.
+- Tests use a fake client (`OutlineTest` in `engine/tests/test_units.py`); no test may
+  call the API.
 
 ## Git
 
